@@ -61,6 +61,9 @@ ClientState *UARTTCPServerComponent::accept_client_(AsyncClient *client) {
     if (clients_.size() >= max_clients_) {
       ESP_LOGD(TAG, "'%s' rejecting client %s: max_clients=%u reached",
                name_.empty() ? "(no id)" : name_.c_str(), remote_addr_(client).c_str(), (unsigned) max_clients_);
+      // Retire on close; without onDisconnect the rejected client would leak.
+      client->onDisconnect(
+          [](void *arg, AsyncClient *c) { static_cast<UARTTCPServerComponent *>(arg)->retire_client_(c); }, this);
       client->close();
       total_clients_rejected_++;
       return nullptr;
@@ -97,13 +100,17 @@ ClientState *UARTTCPServerComponent::accept_client_(AsyncClient *client) {
       },
       slot);
 
+  // onDisconnect is the terminal notification for every accepted client
+  // (also after onError), so it is where the client is retired. The slot may
+  // already serve a newer client; only clear its state if it is still ours.
   client->onDisconnect(
       [](void *arg, AsyncClient *c) {
         auto *cs = static_cast<ClientState *>(arg);
-        cs->connected = false;
+        if (cs->client == c)
+          cs->connected = false;
         const char *id = cs->server->name_.empty() ? "(no id)" : cs->server->name_.c_str();
-        ESP_LOGI(TAG, "'%s' client disconnected %s",
-                 id, remote_addr_(cs->client).c_str());
+        ESP_LOGI(TAG, "'%s' client disconnected", id);
+        cs->server->retire_client_(c);
       },
       slot);
 
@@ -111,9 +118,9 @@ ClientState *UARTTCPServerComponent::accept_client_(AsyncClient *client) {
       [](void *arg, AsyncClient *c, int8_t error) {
         auto *cs = static_cast<ClientState *>(arg);
         const char *id = cs->server->name_.empty() ? "(no id)" : cs->server->name_.c_str();
-        ESP_LOGW(TAG, "'%s' client error %s: %d",
-                 id, remote_addr_(cs->client).c_str(), error);
-        cs->connected = false;
+        ESP_LOGW(TAG, "'%s' client error: %d", id, error);
+        if (cs->client == c)
+          cs->connected = false;
       },
       slot);
 
@@ -185,7 +192,25 @@ void UARTTCPServerComponent::enqueue_tx_(ClientState *cs, const uint8_t *data, s
            remote_addr_(cs->client).c_str(), (unsigned) (len - free_space));
 }
 
+void UARTTCPServerComponent::retire_client_(AsyncClient *client) {
+  LockGuard guard(retired_lock_);
+  retired_clients_.push_back(client);
+}
+
+void UARTTCPServerComponent::reap_retired_clients_() {
+  std::vector<AsyncClient *> retired;
+  {
+    LockGuard guard(retired_lock_);
+    if (retired_clients_.empty())
+      return;
+    retired.swap(retired_clients_);
+  }
+  for (auto *client : retired)
+    delete client;
+}
+
 void UARTTCPServerComponent::loop() {
+  reap_retired_clients_();
   merge_rx_();
   drain_tx_();
 

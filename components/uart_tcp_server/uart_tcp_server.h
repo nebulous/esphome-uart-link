@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esphome/core/component.h"
+#include "esphome/core/helpers.h"
 #include "esphome/components/uart/uart_component.h"
 #include "esphome/components/async_tcp/async_tcp.h"
 #include "../uart_common/spsc_ring_buffer.h"
@@ -66,6 +67,11 @@ class UARTTCPServerComponent : public uart::UARTComponent, public Component {
   void merge_rx_();
   void drain_tx_();
   void enqueue_tx_(ClientState *cs, const uint8_t *data, size_t len);
+  // Queue a closed AsyncClient for deletion. The server owns every accepted
+  // AsyncClient; deleting it on the TCP task could free an object the main
+  // loop is still using, so loop() deletes retired clients instead.
+  void retire_client_(AsyncClient *client);
+  void reap_retired_clients_();
 
   uint16_t port_{0};
   size_t max_clients_{2};
@@ -83,6 +89,10 @@ class UARTTCPServerComponent : public uart::UARTComponent, public Component {
 
   AsyncServer *tcp_server_{nullptr};
   std::vector<ClientState *> clients_;
+
+  // Closed clients awaiting deletion on the main loop. Filled from TCP callbacks.
+  std::vector<AsyncClient *> retired_clients_;
+  Mutex retired_lock_;
 
   // Merged RX — bytes from all client rings are drained here on each loop()
   uart_common::SPSCRingBuffer merged_ring_;
